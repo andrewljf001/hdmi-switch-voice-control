@@ -1,0 +1,223 @@
+# Mrocioa HDMI Switch — ESP32 BLE Bridge (ESPHome)
+# STATUS: DRAFT — not yet validated on real hardware. See repo README for open tasks.
+#
+# What it does: bridges the switch's BLE protocol into Home Assistant
+#   - select entity  -> input channel (1-5)
+#   - switch entity  -> auto-switch on/off
+#   - button entities-> CEC power / volume / mute (toward the TV)
+#   - text sensors   -> current channel / detected device per port / TV brand
+#
+# Flash with:  esphome run hdmi-switch-bridge.yaml
+# Protocol reference: https://github.com/andrewljf001/hdmi-switch-ble-protocol
+
+substitutions:
+  name: hdmi-switch-bridge
+  # Find your switch's MAC with a BLE scanner (device name starts with "CYHB")
+  switch_mac: "AA:BB:CC:DD:EE:FF"
+
+esphome:
+  name: ${name}
+  friendly_name: HDMI Switch Bridge
+
+esp32:
+  board: esp32dev          # change to your board, e.g. esp32s3box
+  framework:
+    type: esp-idf          # more stable for BLE+WiFi coexistence, esp. on S3
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:      # native Home Assistant connection
+ota:
+logger:
+  level: INFO
+
+# ---------- BLE client: connect to the switch ----------
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+
+ble_client:
+  - mac_address: ${switch_mac}
+    id: hdmi_switch_ble
+    on_connect:
+      then:
+        - logger.log: "Connected to HDMI switch"
+        - delay: 1s
+        # Request a full state dump on connect
+        - ble_client.ble_write:
+            id: hdmi_switch_ble
+            service_uuid: FFF0
+            characteristic_uuid: FFF1   # write characteristic — UNCONFIRMED, verify with nRF Connect
+            value: !lambda |-
+              std::string s = "AT+PIN = ALL";
+              return std::vector<unsigned char>(s.begin(), s.end());
+    on_disconnect:
+      then:
+        - logger.log: "HDMI switch disconnected"
+
+# ---------- Notifications: parse device state ----------
+text_sensor:
+  - platform: ble_client
+    ble_client_id: hdmi_switch_ble
+    id: raw_notify
+    name: "Raw Protocol Message"
+    internal: true              # raw messages stay out of the HA UI
+    service_uuid: FFF0
+    characteristic_uuid: FFF2   # notify characteristic — UNCONFIRMED, verify with nRF Connect
+    notify: true
+    on_notify:
+      then:
+        - lambda: |-
+            // Protocol messages have no terminator: reassemble and split on "AT+" prefix
+            static std::string buf;
+            buf += x;
+            size_t pos;
+            while ((pos = buf.find("AT+", 3)) != std::string::npos) {
+              std::string msg = buf.substr(0, pos);
+              buf.erase(0, pos);
+              id(handle_msg)->execute(msg);
+            }
+            // Fallback: short complete message sitting in the buffer
+            if (buf.rfind("AT+CCC", 0) == 0 && buf.size() <= 12) {
+              id(handle_msg)->execute(buf);
+              buf.clear();
+            }
+
+  - platform: template
+    id: current_channel_text
+    name: "Current Channel"
+  - platform: template
+    id: tv_brand
+    name: "TV Brand"
+  - platform: template
+    id: port1_device
+    name: "Port 1 Device"
+  - platform: template
+    id: port2_device
+    name: "Port 2 Device"
+  - platform: template
+    id: port3_device
+    name: "Port 3 Device"
+  - platform: template
+    id: port4_device
+    name: "Port 4 Device"
+  - platform: template
+    id: port5_device
+    name: "Port 5 Device"
+
+script:
+  - id: handle_msg
+    parameters:
+      msg: string
+    then:
+      - lambda: |-
+          auto trim = [](std::string s){
+            while(!s.empty() && (s.back()=='\r'||s.back()=='\n'||s.back()==' ')) s.pop_back();
+            return s;
+          };
+          std::string m = trim(msg);
+          ESP_LOGI("proto", "MSG: %s", m.c_str());
+
+          auto after_eq = [&](const std::string& s)->std::string{
+            size_t p = s.find('=');
+            if (p==std::string::npos) return "";
+            p++;
+            while (p<s.size() && s[p]==' ') p++;
+            return s.substr(p);
+          };
+
+          if (m.rfind("AT+CCC", 0) == 0) {            // switch confirmation -> current channel
+            std::string ch = after_eq(m).substr(0,1);
+            id(current_channel_text).publish_state(ch);
+            id(input_channel).publish_state("Input " + ch);
+          } else if (m.rfind("AT+CCN", 0) == 0) {     // current channel + device
+            std::string rest = after_eq(m);
+            if (!rest.empty()) {
+              std::string ch = rest.substr(0,1);
+              id(current_channel_text).publish_state(ch);
+              id(input_channel).publish_state("Input " + ch);
+            }
+          } else if (m.rfind("AT+RAS", 0) == 0) {     // per-port status / auto-switch state
+            std::string rest = after_eq(m);
+            if (rest.rfind("ASW_ON",0)==0)  id(auto_switch).publish_state(true);
+            else if (rest.rfind("ASW_OFF",0)==0) id(auto_switch).publish_state(false);
+            else if (!rest.empty()) {
+              std::string ch = rest.substr(0,1);
+              std::string dev = rest.size()>2 ? rest.substr(2) : "";
+              if (dev == "......") dev = "Apple TV";   // firmware reports Apple TV as six dots
+              if (dev == "Nosrc act") dev = "(empty)";
+              if (ch=="1") id(port1_device).publish_state(dev);
+              if (ch=="2") id(port2_device).publish_state(dev);
+              if (ch=="3") id(port3_device).publish_state(dev);
+              if (ch=="4") id(port4_device).publish_state(dev);
+              if (ch=="5") id(port5_device).publish_state(dev);
+            }
+          } else if (m.rfind("AT+ASW", 0) == 0) {
+            std::string v = after_eq(m);
+            id(auto_switch).publish_state(v.rfind("ON",0)==0);
+          } else if (m.rfind("AT+TVD", 0) == 0) {
+            std::string v = after_eq(m);
+            if (v=="SNY") v="Sony"; else if (v=="SAM") v="Samsung"; else if (v=="GSM") v="LG";
+            id(tv_brand).publish_state(v);
+          }
+
+# ---------- Generic command sender ----------
+  - id: send_cmd
+    parameters:
+      cmd: string
+    then:
+      - ble_client.ble_write:
+          id: hdmi_switch_ble
+          service_uuid: FFF0
+          characteristic_uuid: FFF1
+          value: !lambda |-
+            return std::vector<unsigned char>(cmd.begin(), cmd.end());
+
+# ---------- HA entity: input select ----------
+select:
+  - platform: template
+    id: input_channel
+    name: "HDMI Input"
+    options:
+      - "Input 1"
+      - "Input 2"
+      - "Input 3"
+      - "Input 4"
+      - "Input 5"
+    optimistic: false
+    set_action:
+      - script.execute:
+          id: send_cmd
+          cmd: !lambda 'return std::string("AT+CCC = ") + x.substr(6);'
+
+# ---------- HA entity: auto-switch ----------
+switch:
+  - platform: template
+    id: auto_switch
+    name: "Auto Switch"
+    optimistic: false
+    turn_on_action:
+      - script.execute: { id: send_cmd, cmd: "AT+ASW = ON" }
+    turn_off_action:
+      - script.execute: { id: send_cmd, cmd: "AT+ASW = OFF" }
+
+# ---------- HA entities: CEC buttons (incl. TV power) ----------
+button:
+  - platform: template
+    name: "CEC Power"
+    on_press:
+      - script.execute: { id: send_cmd, cmd: "AT+CEC = O" }
+  - platform: template
+    name: "CEC Volume Up"
+    on_press:
+      - script.execute: { id: send_cmd, cmd: "AT+CEC = +" }
+  - platform: template
+    name: "CEC Volume Down"
+    on_press:
+      - script.execute: { id: send_cmd, cmd: "AT+CEC = -" }
+  - platform: template
+    name: "CEC Mute"
+    on_press:
+      - script.execute: { id: send_cmd, cmd: "AT+CEC = M" }
